@@ -276,9 +276,10 @@ describe('a two-player match', () => {
     const { a, b } = await match();
     await run(800, () => a.pong.getState().phase === 'rally' && b.pong.getState().phase === 'rally');
     await run(20);
-    // What one sees at x, the other sees mirrored across the 800px box, give or take the ball's own width.
+    // What one sees at x, the other sees mirrored across the 800px box.
     const width = parseFloat(a.elements.ball.style.width);
-    expect(ballX(a) + ballX(b) + width).toBeCloseTo(800, 0);
+    // Each shows the ball a moment late near the other's paddle, so they differ by what it travels in that moment.
+    expect(Math.abs(ballX(a) + ballX(b) + width - 800)).toBeLessThan(40);
   });
 
   it('gives each point to the same player in both games, and the next serve to whoever scored', async () => {
@@ -369,7 +370,8 @@ describe('a pause in a match', () => {
     expect(a.pong.getState()).toMatchObject({ phase: 'rally', message: null, countdown: null });
     await run(10);
     const width = parseFloat(a.elements.ball.style.width);
-    expect(ballX(a) + ballX(b) + width).toBeCloseTo(800, 0);
+    // Each shows the ball a moment late near the other's paddle, so they differ by what it travels in that moment.
+    expect(Math.abs(ballX(a) + ballX(b) + width - 800)).toBeLessThan(40);
   });
 
   it('comes of a game losing focus or its tab being hidden', async () => {

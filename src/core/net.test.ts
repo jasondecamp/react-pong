@@ -104,31 +104,58 @@ describe('a match between two games', () => {
     expect(state.ball.speed).toBeGreaterThan(0);
   });
 
-  it('draws the ball in the same place for both, however long messages take', () => {
+  it('keeps the ball moving for both, with no wait at the other paddle and no jump off it, however long messages take', () => {
     for (const lag of [0, 0.05, 0.15]) {
-      const { a, b, run, tick, settled } = match({ lag, winningScore: 50 });
-      run(3, () => a.simulation.state.phase === 'rally');
+      const { a, b, tick, run } = match({ lag, winningScore: 50 });
+      run(3, () => a.simulation.state.phase === 'rally' && b.simulation.state.phase === 'rally');
+      // The first exchange teaches each game how late the other's news is.
+      run(4);
+      const before = [{ x: 0, y: 0, waited: 0 }, { x: 0, y: 0, waited: 0 }];
+      let live = false;
       let compared = 0;
       for (let step = 0; step < 60 * 40; step++) {
         tick();
-        const live = a.simulation.state.phase === 'rally' && b.simulation.state.phase === 'rally';
-        if (!live || !settled()) continue;
-        expect(mirrored(b.simulation)).toBeCloseTo(a.simulation.state.ball.x, 4);
-        expect(b.simulation.state.ball.y).toBeCloseTo(a.simulation.state.ball.y, 4);
-        compared++;
+        const wasLive = live;
+        live = a.simulation.state.phase === 'rally' && b.simulation.state.phase === 'rally';
+        [a, b].forEach(({ simulation }, index) => {
+          const { ball, awaiting } = simulation.state;
+          const last = before[index] as { x: number; y: number; waited: number };
+          if (live && wasLive) {
+            // Never more than half as fast again as the ball itself, and never stopped for longer than the frame it turns in.
+            expect(Math.hypot(ball.x - last.x, ball.y - last.y)).toBeLessThanOrEqual(ball.speed * frame * 1.5 + 1e-6);
+            last.waited = awaiting ? last.waited + 1 : 0;
+            expect(last.waited).toBeLessThanOrEqual(1);
+            compared++;
+          } else {
+            last.waited = 0;
+          }
+          last.x = ball.x;
+          last.y = ball.y;
+        });
       }
       expect(compared).toBeGreaterThan(600);
     }
   });
 
-  it('lets a ball heading for the other player pass their paddle and wait for word', () => {
+  it('turns the ball at the same height on both courts', () => {
+    const { a, b, run } = match({ lag: 0.1, winningScore: 50 });
+    run(3, () => a.simulation.state.phase === 'rally');
+    for (let hits = 0; hits < 6; hits++) {
+      // Player b has just been shown a's hit, as late as its news came.
+      run(10, () => b.simulation.state.contact.side === 'left' && b.simulation.state.ball.heading === 1);
+      expect(b.simulation.state.contact.y).toBeCloseTo(a.simulation.state.contact.y, 4);
+      run(10, () => b.simulation.state.ball.heading === -1);
+    }
+  });
+
+  it('stops a ball at the other player\'s paddle when word of it is late', () => {
     const { a, b, run } = match({ lag: 0.3 });
     a.steer = still;
     run(3, () => a.simulation.state.phase === 'rally');
-    // Player a served. With messages this slow, the ball reaches b's side of a's court before b's hit is heard of.
+    // Player a served. Messages this slow are later than the ball is ever held back, so it reaches b's paddle on a's court before b's hit is heard of.
     run(3, () => a.simulation.state.awaiting);
     expect(a.simulation.state.awaiting).toBe(true);
-    expect(a.simulation.state.ball.x).toBe(0);
+    expect(a.simulation.state.ball.x).toBe(a.simulation.state.paddleWidth);
     expect(a.simulation.state.scores).toEqual({ left: 0, right: 0 });
     run(0.5, () => !a.simulation.state.awaiting);
     expect(a.simulation.state.ball.heading).toBe(1);
@@ -192,14 +219,14 @@ describe('a match between two games', () => {
   it('agrees on the ball again when asked to', () => {
     const { a, b, run, settled } = match({ lag: 0.05, winningScore: 50 });
     run(3, () => a.simulation.state.phase === 'rally');
-    run(5, () => settled() && a.simulation.state.ball.heading === -1 && a.simulation.state.ball.x > 400);
+    run(5, () => settled() && a.simulation.state.ball.heading === 1 && a.simulation.state.ball.x < 600);
     // Knock b's ball off its path, as a pause that the two games took at different moments would.
     b.simulation.state.ball.y = Math.min(b.simulation.state.ball.y + 40, 600);
     a.link.sync();
-    run(0.2, () => b.mail.length === 0);
-    run(0.05);
-    expect(mirrored(b.simulation)).toBeCloseTo(a.simulation.state.ball.x, 4);
-    expect(b.simulation.state.ball.y).toBeCloseTo(a.simulation.state.ball.y, 4);
+    run(0.2, () => b.mail.every(({ message }) => message.type !== 'ball'));
+    // Level again, give or take what a's ball was still making up.
+    expect(Math.abs(mirrored(b.simulation) - a.simulation.state.ball.x)).toBeLessThan(15);
+    expect(Math.abs(b.simulation.state.ball.y - a.simulation.state.ball.y)).toBeLessThan(15);
   });
 });
 

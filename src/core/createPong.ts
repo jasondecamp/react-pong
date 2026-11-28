@@ -545,6 +545,7 @@ export const createPong = (elements: PongElements, initialOptions: PongOptions =
     // The news that ended the match may be waiting still: the other player's last miss. Take it in first.
     if (link != null && inbound.length > 0) {
       for (const report of inbound) link.receive(report.message, 0);
+      simulation.remoteNow();
       const events = simulation.step(0.001, 0);
       if (events.includes('point')) scored();
     }
