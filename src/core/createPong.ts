@@ -543,7 +543,8 @@ export const createPong = (elements: PongElements, initialOptions: PongOptions =
   const endMatch = () => {
     clearMatchTimer();
     // The news that ended the match may be waiting still: the other player's last miss. Take it in first.
-    if (link != null && inbound.length > 0) {
+    // It may also be held back until the ball is shown reaching the edge, which there is no more time for.
+    if (link != null) {
       for (const report of inbound) link.receive(report.message, 0);
       simulation.remoteNow();
       const events = simulation.step(0.001, 0);
