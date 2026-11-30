@@ -19,6 +19,12 @@ export type Paddle = {
   direction: Direction;
   /** Seconds it has kept moving in `direction`, up to `maxHold`. */
   held: number;
+  /**
+   * How far from `y` to draw it, in px. A remote player's paddle is put
+   * where they last reported it, and drawn easing there from where it was
+   * shown rather than jumping. Otherwise `0`.
+   */
+  offset: number;
   /** Where an AI paddle has chosen to wait, as the y of its top edge, or `null`. */
   target: number | null;
   /** How an AI paddle means to return the ball coming at it. */
@@ -138,8 +144,10 @@ export type Simulation = {
   setRemote: (remote: boolean) => void;
   /**
    * The remote player's paddle, as they reported it: its top edge, the way it
-   * was moving, and for how long. The next step takes it in, carried forward
-   * by `age`, the seconds from the report to the end of that step.
+   * was moving, and for how long. `age` is the seconds from the report to
+   * the end of the next step. The paddle is shown a constant moment behind
+   * the player, so the report takes effect once it is that old; one that
+   * arrives older is carried forward by the difference.
    */
   remotePaddle: (y: number, direction: Direction, held: number, age: number) => void;
   /**
@@ -149,8 +157,17 @@ export type Simulation = {
    * of that step.
    */
   remoteBall: (ball: BallReport, kind: BallReportKind, contactY: number, age: number) => void;
-  /** The remote player's paddle missed the ball: the point is this side's, at the next step. */
-  remoteMiss: () => void;
+  /**
+   * The remote player's paddle missed the ball: the point is this side's, at
+   * the next step, with the ball left at `x`, `y`, where it came to rest for
+   * them, already turned to this side's view.
+   */
+  remoteMiss: (x: number, y: number) => void;
+  /**
+   * Take in what the remote player has reported at the next step, without
+   * waiting for the ball to be shown reaching it: the match is ending.
+   */
+  remoteNow: () => void;
   pause: () => void;
   resume: () => void;
   reset: () => void;
@@ -203,6 +220,29 @@ const maxBounces = 8;
 // A report from a remote player is never carried forward by more than this
 // many seconds: a staler one is a connection problem, not a game to catch up.
 const maxAge = 1;
+// A remote player's paddle is drawn closing this much of the gap to where
+// they reported it every this many seconds, so that late news of it shows as
+// a quick slide and not a jump.
+const paddleEase = 0.05;
+// A remote player's paddle is shown a constant moment behind them, so that
+// every start and stop they report is replayed as it happened: carried
+// forward to the present instead, it overran each stop and had to come back.
+// The moment is as long as their reports take to arrive, in seconds: it
+// starts here, grows at once to cover a slower report plus a margin, shrinks
+// slowly when they come quicker, and never passes the limit.
+const paddleDelayStart = 0.05;
+const paddleDelayMargin = 0.01;
+const paddleDelayShrink = 0.02;
+const paddleDelayMax = 0.25;
+// More reports than arrive in that time.
+const paddleReportsKept = 16;
+// Against a remote player the ball is shown in each paddle's own time: at
+// this side's paddle as it is now, and at theirs the same moment behind as
+// their paddle is shown, which is when their word on it arrives. In between
+// it runs a little slow on the way to them and a little fast on the way
+// back, never by more than this, so it neither waits at their paddle nor
+// jumps on leaving it.
+const ballWarpMax = 0.5;
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
@@ -220,8 +260,8 @@ export const createSimulation = (random: () => number): Simulation => {
     paddleHeight: 0,
     paddleSpeed: 1.2,
     ball: { x: 0, y: 0, speed: 0, heading: 1, angle: 0 },
-    left: { y: 0, direction: 0, held: 0, target: null, shot: 'center', aim: 0 },
-    right: { y: 0, direction: 0, held: 0, target: null, shot: 'center', aim: 0 },
+    left: { y: 0, direction: 0, held: 0, offset: 0, target: null, shot: 'center', aim: 0 },
+    right: { y: 0, direction: 0, held: 0, offset: 0, target: null, shot: 'center', aim: 0 },
     contact: { side: 'left', x: 0, y: 0 },
     scores: { left: 0, right: 0 },
     phase: 'start',
@@ -241,13 +281,30 @@ export const createSimulation = (random: () => number): Simulation => {
     kind: 'sync' as BallReportKind,
     contactY: 0,
     age: 0,
+    // Arrived since the last step, so its age already runs to the end of the coming one.
+    fresh: false,
     miss: false,
-    hasPaddle: false,
-    paddleY: 0,
-    paddleDirection: 0 as Direction,
-    paddleHeld: 0,
-    paddleAge: 0,
+    missX: 0,
+    missY: 0,
+    // Take in whatever is waiting at the next step, wherever the ball is showing.
+    now: false,
   };
+  // How far behind the remote player's game the ball is showing, in seconds.
+  let ballLag = 0;
+  // The remote player's paddle reports not yet shown, oldest first from
+  // `paddleNext`: a ring, so that taking them in allocates nothing. `due` is
+  // the seconds from the end of the coming step to the moment the report
+  // takes effect; `fresh` marks one that arrived since the last step.
+  const paddleReports = Array.from({ length: paddleReportsKept }, () => ({
+    y: 0,
+    direction: 0 as Direction,
+    held: 0,
+    due: 0,
+    fresh: false,
+  }));
+  let paddleNext = 0;
+  let paddleCount = 0;
+  let paddleDelay = paddleDelayStart;
   let ai = aiProfiles.normal;
   let winningScore = 11;
   // For each paddle the AI plays: the seconds since it last decided, and
@@ -330,6 +387,7 @@ export const createSimulation = (random: () => number): Simulation => {
   /** Send the ball off from the face of the server's paddle. */
   const launch = (server: Side) => {
     const { ball } = state;
+    ballLag = 0;
     ball.x = server === 'left' ? state.paddleWidth : state.width - state.paddleWidth - state.ballWidth;
     ball.y = clamp(
       state[server].y + (state.paddleHeight - state.ballHeight) / 2,
@@ -410,6 +468,7 @@ export const createSimulation = (random: () => number): Simulation => {
     // Scoring earns the next serve.
     state.server = scorer;
     state.ball.speed = 0;
+    ballLag = 0;
     state.awaiting = false;
     if (!state.remote) dismiss('left');
     events.push('point');
@@ -512,9 +571,11 @@ export const createSimulation = (random: () => number): Simulation => {
   // the paddle it is heading for, or the edge behind that paddle, and carries
   // on from there with the time left. The paddles have already moved, so each
   // is placed where it was at the moment the ball reached it. A remote
-  // player's paddle is theirs to judge: a ball heading for it carries on past
-  // its face and off the court, and waits there for their word.
-  const moveBall = (dt: number, leftBefore: number, rightBefore: number) => {
+  // player's paddle is theirs to judge, so a ball heading for it stops and
+  // waits for their word, in the place it will be if this side has read it
+  // right: at the face of their paddle if it shows as meeting the ball here,
+  // and otherwise at the edge of the court, where a missed ball lies.
+  const moveBall = (dt: number, leftBefore: number, rightBefore: number, span = dt) => {
     const { ball } = state;
     const maxY = state.height - state.ballHeight;
     const leftFace = state.paddleWidth;
@@ -535,9 +596,8 @@ export const createSimulation = (random: () => number): Simulation => {
       const heading: Side = ball.heading === -1 ? 'left' : 'right';
       const face = heading === 'left' ? leftFace : rightFace;
       const theirs = state.remote && heading === 'left';
-      let edge = state.width - state.ballWidth;
-      if (heading === 'left') edge = theirs ? -state.ballWidth : 0;
-      const target = missed || theirs ? edge : face;
+      const edge = heading === 'left' ? 0 : state.width - state.ballWidth;
+      const target = missed ? edge : face;
       let reached = false;
       const fromX = ball.x;
       const fromY = ball.y;
@@ -576,8 +636,19 @@ export const createSimulation = (random: () => number): Simulation => {
         events.push('wall');
       } else if (reached) {
         ball.x = target;
-        if (theirs) {
+        if (theirs && missed) {
           state.awaiting = true;
+        } else if (theirs && inbox.miss) {
+          // Their word is in already: it got past them.
+          missed = true;
+        } else if (theirs && inbox.hasBall) {
+          state.awaiting = true;
+        } else if (theirs) {
+          // Their word is late. On their paddle as it shows here, the ball
+          // stops at its face and waits; off it, the ball goes on to the edge
+          // and waits there.
+          if (paddleTo >= ball.y + state.ballHeight || ball.y >= paddleTo + state.paddleHeight) missed = true;
+          else state.awaiting = true;
         } else if (missed && state.attract) {
           // Nothing scores in attract mode: the side that would have serves the next ball.
           state.server = heading === 'left' ? 'right' : 'left';
@@ -586,22 +657,40 @@ export const createSimulation = (random: () => number): Simulation => {
         } else if (missed) {
           point(heading === 'left' ? 'right' : 'left');
         } else {
-          hit(heading, paddleTo, (paddle.y - before) / dt);
+          hit(heading, paddleTo, (paddle.y - before) / span);
         }
       }
     }
   };
 
-  /** Take in the remote player's paddle, if they have reported it since the last step, and say whether they had. */
-  const takePaddle = () => {
-    if (!inbox.hasPaddle) return false;
-    inbox.hasPaddle = false;
+  /**
+   * Show the remote player's paddle as their reports that have come due
+   * describe it, and say whether one had: the paddle has then been carried
+   * to the end of this step already.
+   */
+  const takePaddle = (elapsed: number) => {
     const { left } = state;
-    left.y = clamp(inbox.paddleY, 0, Math.max(0, state.height - state.paddleHeight));
-    left.direction = inbox.paddleDirection;
-    left.held = Math.min(Math.max(0, inbox.paddleHeld), maxHold);
-    movePaddle(left, Math.min(inbox.paddleAge, maxAge), null);
-    return true;
+    let taken = false;
+    for (let index = 0; index < paddleCount; index++) {
+      const report = paddleReports[(paddleNext + index) % paddleReportsKept];
+      if (report == null) continue;
+      if (report.fresh) report.fresh = false;
+      else report.due -= elapsed;
+    }
+    for (let report = paddleReports[paddleNext]; paddleCount > 0 && report != null && report.due <= 0; report = paddleReports[paddleNext]) {
+      paddleNext = (paddleNext + 1) % paddleReportsKept;
+      paddleCount -= 1;
+      const shown = left.y + left.offset;
+      left.y = clamp(report.y, 0, Math.max(0, state.height - state.paddleHeight));
+      left.direction = report.direction;
+      left.held = Math.min(Math.max(0, report.held), maxHold);
+      // It took effect this long before the end of the step.
+      movePaddle(left, Math.min(-report.due, maxAge), null);
+      // Drawn from where it was showing, and eased from there.
+      left.offset = shown - left.y;
+      taken = true;
+    }
+    return taken;
   };
 
   /**
@@ -609,14 +698,27 @@ export const createSimulation = (random: () => number): Simulation => {
    * last step, and say whether a ball was: it has then been carried to the
    * end of this step already.
    */
-  const takeBall = () => {
+  const takeBall = (elapsed: number) => {
+    if (inbox.fresh) inbox.fresh = false;
+    else inbox.age += elapsed;
+    // A hit or a miss is shown when the ball gets to it here, which is where it stops to wait.
+    const arrived = state.awaiting || state.ball.heading !== -1 || state.phase !== 'rally' || inbox.now;
+    inbox.now = false;
     if (inbox.miss) {
+      if (!arrived) return false;
       inbox.miss = false;
       inbox.hasBall = false;
-      if (state.phase === 'rally') point('right');
+      ballLag = 0;
+      if (state.phase === 'rally') {
+        // Where it ended up for them, wherever this side had stopped it.
+        state.ball.x = clamp(inbox.missX, -state.ballWidth, state.width);
+        state.ball.y = clamp(inbox.missY, 0, Math.max(0, state.height - state.ballHeight));
+        point('right');
+      }
       return false;
     }
     if (!inbox.hasBall) return false;
+    if (inbox.kind === 'hit' && !arrived) return false;
     inbox.hasBall = false;
     const { ball, contact } = state;
     const serve = inbox.kind === 'serve';
@@ -640,11 +742,35 @@ export const createSimulation = (random: () => number): Simulation => {
       contact.y = inbox.contactY;
       events.push('paddle');
     }
-    // Carry it forward to the end of this step. The paddles stay where the step has put them.
-    for (let rest = Math.min(inbox.age, maxAge); rest > 0; rest -= maxDt) {
+    // It leaves their paddle here as late as the news of it came, and makes
+    // that up on the way over. Only what is too old for that, or a ball in
+    // the middle of the court, is carried forward to the end of this step.
+    // The paddles stay where the step has put them.
+    const age = Math.min(inbox.age, maxAge);
+    ballLag = inbox.kind === 'sync' ? 0 : Math.min(age, paddleDelayMax);
+    for (let rest = age - ballLag; rest > 0; rest -= maxDt) {
       moveBall(Math.min(rest, maxDt), state.left.y, state.right.y);
     }
     return true;
+  };
+
+  /**
+   * How much of a step the ball moves through against a remote player: less
+   * on its way to them, until it is as far behind as their paddle shows, and
+   * more on its way back, until it is level again as it reaches this side.
+   */
+  const warp = (elapsed: number) => {
+    const { ball } = state;
+    const vx = ball.speed * Math.cos(ball.angle);
+    if (!(vx > 0)) return elapsed;
+    const outbound = ball.heading === -1;
+    // The ball's own time to the paddle it is heading for, and the time it should be shown taking.
+    const left = Math.max(0, outbound ? ball.x - state.paddleWidth : state.width - state.paddleWidth - state.ballWidth - ball.x) / vx;
+    const shown = left + (outbound ? paddleDelay - ballLag : -ballLag);
+    const rate = shown > 0 ? clamp(left / shown, 1 - ballWarpMax, 1 + ballWarpMax) : 1 + ballWarpMax;
+    const moved = elapsed * rate;
+    ballLag = Math.max(0, ballLag + elapsed - moved);
+    return moved;
   };
 
   return {
@@ -701,6 +827,17 @@ export const createSimulation = (random: () => number): Simulation => {
       if (state.phase !== 'start' || state.width <= 0 || state.height <= 0) return;
       if (state.attract) endAttract();
       state.server = server ?? (random() < 0.5 ? 'left' : 'right');
+      if (state.remote) {
+        // Each game has only ever been told of the other's paddle moving, not
+        // where it stood, so a match starts with both in the middle for both.
+        for (const paddle of [state.left, state.right] as const) {
+          paddle.y = Math.max(0, state.height - state.paddleHeight) / 2;
+          paddle.held = 0;
+          paddle.offset = 0;
+        }
+        state.left.direction = 0;
+        paddleCount = 0;
+      }
       state.phase = 'toss';
       state.countdown = 0;
       state.ball.speed = 0;
@@ -713,19 +850,30 @@ export const createSimulation = (random: () => number): Simulation => {
       if (state.attract) endAttract();
       state.remote = remote;
       state.awaiting = false;
+      state.left.offset = 0;
       inbox.hasBall = false;
       inbox.miss = false;
-      inbox.hasPaddle = false;
+      inbox.now = false;
+      ballLag = 0;
+      paddleCount = 0;
+      paddleDelay = paddleDelayStart;
       dismiss('left');
     },
 
     remotePaddle: (y, direction, held, age) => {
       if (!state.remote) return;
-      inbox.hasPaddle = true;
-      inbox.paddleY = y;
-      inbox.paddleDirection = direction;
-      inbox.paddleHeld = held;
-      inbox.paddleAge = Math.max(0, age);
+      const old = Math.max(0, age);
+      // With the ring full, the newest report gives way: the next one says where the paddle is anyway.
+      const report = paddleReports[(paddleNext + Math.min(paddleCount, paddleReportsKept - 1)) % paddleReportsKept];
+      if (report == null) return;
+      if (paddleCount < paddleReportsKept) paddleCount += 1;
+      report.y = y;
+      report.direction = direction;
+      report.held = held;
+      report.due = paddleDelay - old;
+      report.fresh = true;
+      const wanted = Math.min(old + paddleDelayMargin, paddleDelayMax);
+      paddleDelay += (wanted - paddleDelay) * (wanted > paddleDelay ? 1 : paddleDelayShrink);
     },
 
     remoteBall: (ball, kind, contactY, age) => {
@@ -739,10 +887,18 @@ export const createSimulation = (random: () => number): Simulation => {
       inbox.kind = kind;
       inbox.contactY = contactY;
       inbox.age = Math.max(0, age);
+      inbox.fresh = true;
     },
 
-    remoteMiss: () => {
-      if (state.remote) inbox.miss = true;
+    remoteMiss: (x, y) => {
+      if (!state.remote) return;
+      inbox.miss = true;
+      inbox.missX = x;
+      inbox.missY = y;
+    },
+
+    remoteNow: () => {
+      inbox.now = true;
     },
 
     pause: () => {
@@ -763,9 +919,13 @@ export const createSimulation = (random: () => number): Simulation => {
       state.winner = null;
       state.attract = false;
       state.awaiting = false;
+      state.left.offset = 0;
       inbox.hasBall = false;
       inbox.miss = false;
-      inbox.hasPaddle = false;
+      inbox.now = false;
+      ballLag = 0;
+      paddleCount = 0;
+      paddleDelay = paddleDelayStart;
       dismiss('left');
       dismiss('right');
       parkBall();
@@ -798,12 +958,16 @@ export const createSimulation = (random: () => number): Simulation => {
       if (aiLeft) think('left', elapsed);
       if (state.attract) think('right', elapsed);
       // A paddle or ball they have just reported is carried to the end of this step as it is taken in.
-      if (!(state.remote && takePaddle())) {
+      if (state.left.offset !== 0) {
+        state.left.offset *= Math.exp(-elapsed / paddleEase);
+        if (Math.abs(state.left.offset) < 0.1) state.left.offset = 0;
+      }
+      if (!(state.remote && takePaddle(elapsed))) {
         movePaddle(state.left, elapsed, aiLeft ? aiDestination(state, 'left', ai) : null);
       }
       movePaddle(state.right, elapsed, state.attract ? aiDestination(state, 'right', ai) : null);
-      if (state.remote && takeBall()) return events;
-      if (inPlay()) moveBall(elapsed, leftBefore, rightBefore);
+      if (state.remote && takeBall(elapsed)) return events;
+      if (inPlay()) moveBall(state.remote && !state.awaiting ? warp(elapsed) : elapsed, leftBefore, rightBefore, elapsed);
       else if (state.phase === 'toss') stepToss(elapsed);
       return events;
     },
